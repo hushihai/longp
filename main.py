@@ -57,7 +57,17 @@ def cmd_auto():
     """模拟盘自动扫描+下单，供定时任务调用。"""
     from scanner import scan_strategy_candidates
     from scorer import score_candidates
-    from portfolio import get_account_snapshot, get_active_auto_buy_orders, get_current_positions, get_today_orders, place_paper_buy_order
+    from portfolio import (
+        evaluate_position_exits,
+        get_account_snapshot,
+        get_active_auto_buy_orders,
+        get_current_positions,
+        get_today_auto_sell_symbols,
+        get_today_orders,
+        latest_auto_buy_rules,
+        place_paper_buy_order,
+        place_paper_sell_order,
+    )
     from risk import apply_risk
     from strategy import (
         BENCHMARK_SYMBOLS, MarketSnapshot, classify_entry, entry_timing_filter_reason,
@@ -75,6 +85,43 @@ def cmd_auto():
             print(f"[{ts}] auto 非美股盘中，跳过扫描")
         return
     today = beijing_now.strftime("%Y-%m-%d")
+
+    positions = get_current_positions()
+    if positions:
+        try:
+            from longport.openapi import QuoteContext
+            from config import create_longport_config
+            quote_ctx = QuoteContext(create_longport_config())
+            symbols = [p["symbol"] for p in positions]
+            quotes = {str(q.symbol): float(getattr(q, "last_done", 0) or 0) for q in quote_ctx.quote(symbols)}
+        except Exception as exc:
+            quotes = {}
+            print(f"[{ts}] 持仓止盈止损检查失败: {str(exc)[:120]}")
+        exits = evaluate_position_exits(
+            positions,
+            quotes,
+            latest_auto_buy_rules(),
+            get_today_auto_sell_symbols(beijing_now),
+        )
+        for e in exits:
+            order = place_paper_sell_order(
+                symbol=e["symbol"],
+                quantity=e["quantity"],
+                price=e["last_price"],
+                exit_reason=e["exit_reason"],
+                stop_loss_price=e["stop_loss"],
+                take_profit_price=e["take_profit"],
+                metadata={
+                    "cost_price": e["cost_price"],
+                    "pnl_pct": e["pnl_pct"],
+                    "source_order_id": e["source_order_id"],
+                },
+            )
+            if order and order.get("status") == "submitted":
+                print(f"[{ts}] ★★★ 卖出 {e['symbol']} reason={e['exit_reason']} qty={order['quantity']} "
+                      f"last={e['last_price']:.2f} pnl={e['pnl_pct']:+.2f}%")
+            elif order and order.get("status") == "error":
+                print(f"[{ts}] ✗ {e['symbol']} 卖出失败: {order.get('error', 'unknown')[:80]}")
 
     candidates = scan_strategy_candidates()
     if not candidates:
